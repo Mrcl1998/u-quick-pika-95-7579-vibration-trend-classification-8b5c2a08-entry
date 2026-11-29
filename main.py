@@ -392,7 +392,13 @@ def classify(t, v):
         post = yc[onset_idx:]
         if post:
             lend = median(post[-max(3, len(post) // 3):])
-            if abs(lend - l0) < max(0.10, 3.0 * sig_pre):
+            # Unconfirmed but real departure: the end level is still
+            # clearly above baseline, just on too few readings to
+            # confirm. The bar is noise-relative (twice the robust
+            # pre-change scale, floor 0.06 dex ~ 15%) so a weak
+            # ~1.2x tail counts, while a series whose end has truly
+            # returned to baseline stays no_change.
+            if abs(lend - l0) < max(0.06, 3.0 * sig_pre):
                 return "no_change", None
         return "insufficient_data", None
     post = yc[onset_idx:]
@@ -428,23 +434,49 @@ def classify(t, v):
     t_prev = tc[onset_idx - 1] if onset_idx > 0 else tc[0]
     onset = 0.5 * (t_prev + t_on)
     if label == "sustained_rise":
-        # band crossing lags a gradual rise; fit the early rise in log
-        # space and extrapolate back to just above baseline.
-        w = yc[onset_idx:onset_idx + 20]
-        tw = tc[onset_idx:onset_idx + 20]
-        if len(w) >= 5:
+        # Band crossing lags a gradual rise, sometimes by weeks: the
+        # band sits above baseline and the early rise creeps under it.
+        # Back-extrapolate instead: fit the rise segment (from the
+        # changepoint split, where the linear piece starts) in log
+        # space on rolling-median values, which damps the AR(1)
+        # noise, and run the fit back to the pre-change baseline
+        # level. The result is clamped so it can never precede the
+        # last reading that still looks like baseline, and the
+        # pullback is capped, so a concave rise cannot be dragged
+        # absurdly early.
+        fit_starts = {min(j, onset_idx), onset_idx}
+        cross = None
+        for fit0 in fit_starts:
+            w = rm[fit0:fit0 + 30]
+            tw = tc[fit0:fit0 + 30]
+            if len(w) < 5:
+                continue
             mw = len(w)
             mt = sum(tw) / mw
             my = sum(w) / mw
             den = sum((x - mt) ** 2 for x in tw)
-            if den > 0:
-                sl = sum((x - mt) * (yy - my) for x, yy in zip(tw, w)) / den
-                if 0.002 < sl < 0.010:
-                    # only for slow rises, where the band crossing lags
-                    # badly; fast rises are already located by the band
-                    cross = mt + (l0 + 0.02 - my) / sl
-                    if t[0] <= cross <= t_on and 3.0 <= t_on - cross <= 25.0:
-                        onset = cross
+            if den <= 0:
+                continue
+            sl = sum((x - mt) * (yy - my) for x, yy in zip(tw, w)) / den
+            if 0.002 < sl < 0.04:
+                c = mt + (l0 - my) / sl
+                if cross is None or c < cross:
+                    cross = c
+        if cross is not None:
+            base_tol = max(0.03, 1.5 * sig_pre)
+            last_base = None
+            for i in range(onset_idx):
+                if rm[i] <= l0 + base_tol:
+                    last_base = i
+            if last_base is not None and last_base + 1 < nc:
+                # onset cannot precede the last baseline reading;
+                # the midpoint to the next reading is the earliest
+                # it can credibly be
+                cross = max(cross, 0.5 * (tc[last_base] + tc[last_base + 1]))
+            elif last_base is not None:
+                cross = max(cross, tc[last_base])
+            if t[0] <= cross <= t_on and 1.0 <= t_on - cross <= 40.0:
+                onset = cross
     onset = min(max(onset, t[0]), t[-1])
     return label, round(onset, 6)
 
@@ -456,15 +488,32 @@ def tail_or_none(ta, tc, yc, sig_pre):
     band = base + max(0.07, 2.5 * sig_pre)
     tail = yc[-5:]
     elev = [i for i, vv in enumerate(tail) if vv > band]
-    dbg("tail base", round(10 ** base, 3), "band", round(10 ** band, 3),
-        "tail", [round(10 ** x, 3) for x in tail], "elev", len(elev),
-        "sig", round(sig_pre, 3))
-    if len(elev) >= 2:
+    # Weak-but-real tail: a ~1.2x elevation sits below the per-reading
+    # band when the noise is small, so individual tail readings may
+    # not cross it. Test the tail median against the pre-tail
+    # baseline instead: it must clear twice the robust noise scale
+    # (or a small relative floor), and so must the last reading, so a
+    # lone glitch cannot move the median and a decaying transient or
+    # slow drift cannot reach it. The decay and early-regime guards
+    # below still apply to anything this test admits.
+    tail_med = median(tail)
+    weak_thr = max(2.0 * sig_pre, 0.04)
+    # A departure is a jump from the level just before the tail, not
+    # a slow drift: the tail median must also clear the median of
+    # the five readings before the tail, or a gently rising series
+    # (whose whole second half sits a little high) would trip it.
+    pre_tail = yc[-10:-5] if len(yc) >= 10 else yc[:-5]
+    pre_med = median(pre_tail) if pre_tail else base
+    weak_elev = (tail_med - base > weak_thr
+                 and tail[-1] - base > weak_thr
+                 and tail_med - pre_med > weak_thr)
+    if len(elev) >= 2 or weak_elev:
         if tail[-1] < max(tail) - max(0.10, 2.0 * sig_pre):
             return "no_change", None
         # return to an earlier high regime: a *sustained* earlier run
         # (>=4 readings) at the elevated level, not a stray outlier
-        elev_med = median([tail[i] for i in elev])
+        elev_vals = [tail[i] for i in elev] if elev else tail
+        elev_med = median(elev_vals)
         early = yc[: max(6, len(yc) - 5)]
         run = []
         for vv in early:
